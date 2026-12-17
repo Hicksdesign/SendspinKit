@@ -1,6 +1,11 @@
 struct PCMFlowDiagnostics: Sendable {
     var writtenFrames: Int64 = 0
     var correctionDrops: Int64 = 0
+    var correctionInserts: Int64 = 0
+    /// Early-wait frames on a playing span left to correction rather than padded.
+    var toleratedWaitFrames: Int64 = 0
+    /// Silence padded into a playing span after startup.
+    var waitPadFrames: Int64 = 0
     var missingFrames: Int64 = 0
     var reanchors: Int64 = 0
     var clearedFrames: Int64 = 0
@@ -12,7 +17,8 @@ struct PCMFlowDiagnostics: Sendable {
 
     var summary: String {
         "ring=\(ringFrames)f written=\(writtenFrames)f writes=\(writes)"
-            + " correctionDrops=\(correctionDrops)f missing=\(missingFrames)f"
+            + " correctionDrops=\(correctionDrops) correctionInserts=\(correctionInserts)"
+            + " toleratedWaits=\(toleratedWaitFrames)f waitPads=\(waitPadFrames)f missing=\(missingFrames)f"
             + " reanchors=\(reanchors) cleared=\(clearedFrames)f"
             + " maxWriteGap=\(maximumWriteGapUs)us deliveryLead=\(deliveryLeadUs)us"
     }

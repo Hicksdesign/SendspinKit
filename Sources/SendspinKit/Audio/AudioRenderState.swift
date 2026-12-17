@@ -4,16 +4,32 @@ import Foundation
 /// Maximum frame size: 8 channels × 4 bytes per sample.
 let maxFrameBytes = 8 * MemoryLayout<Int32>.size
 
+/// Frames a drop or insert is spread across. A lone skipped or repeated frame is a step in the
+/// waveform, heard as a click; resampling a short window by one frame is inaudible. Must stay
+/// below the planner's shortest cadence (`1 / maxSpeedCorrection`, 200 frames) so windows never
+/// overlap.
+let correctionSmoothingFrames = 128
+
+/// How early the playing span may run before a wait pads silence into it. Below this the error
+/// is clock jitter or drift, which drop/insert correction absorbs; padding it writes zeros into
+/// continuous audio every callback.
+let playingSpanWaitToleranceUs: Int64 = 5_000
+
 /// Mutable render state owned by AudioPlayer's lock. Do not copy: the ring and
 /// last-frame storage own allocations that must be released exactly once.
 struct AudioRenderState: @unchecked Sendable {
     var pcmRingBuffer: PCMRingBuffer
     var frameSize: Int = 0
+    /// Bytes per interleaved integer sample (2 or 4); 0 when unknown, which disables smoothing.
+    var bytesPerSample: Int = 0
     var timestampSpans: PCMTimestampSpans
     var mappingGeneration: UInt64 = 0
     private var renderLocalTime: Int64?
     private var renderLocalRemainder: Int64 = 0
     private var needsPlacement = false
+    /// Whether the head span has started playing. Only an unstarted span is placed exactly by
+    /// waiting; a playing one waits only past `playingSpanWaitToleranceUs`.
+    private var headSpanStarted = false
     private var acceptedEnd: PCMTimestampSpan?
 
     init(pcmRingBuffer: PCMRingBuffer) {
@@ -32,6 +48,7 @@ struct AudioRenderState: @unchecked Sendable {
         renderLocalTime = nil
         renderLocalRemainder = 0
         needsPlacement = false
+        headSpanStarted = false
         reanchorRequested = false
         pendingReanchorServerTime = 0
         resetCorrection()
@@ -65,6 +82,7 @@ struct AudioRenderState: @unchecked Sendable {
         guard timestampSpans.canAppend(span, sampleRate: sampleRate) else { return 0 }
         if timestampSpans.first == nil {
             needsPlacement = true
+            headSpanStarted = false
             if !continuous {
                 resetCorrection()
             }
@@ -90,6 +108,7 @@ struct AudioRenderState: @unchecked Sendable {
             return
         }
         framesConsumed += Int64(frames)
+        headSpanStarted = end.frames > 0
         let next = timestampSpans.first ?? end
         cursorMicroseconds = next.serverTime
         cursorRemainder = next.remainder
@@ -138,6 +157,8 @@ struct AudioRenderState: @unchecked Sendable {
 
     var lastFrameStorage: UnsafeMutableRawBufferPointer =
         .allocate(byteCount: maxFrameBytes, alignment: 8)
+    private var smoothingStorage: UnsafeMutableRawBufferPointer =
+        .allocate(byteCount: (correctionSmoothingFrames + 1) * maxFrameBytes, alignment: 8)
     var lastFrameValid: Bool = false
 
     var correctionSchedule = CorrectionSchedule()
@@ -207,6 +228,7 @@ struct AudioRenderState: @unchecked Sendable {
         pcmRingBuffer.deallocate()
         timestampSpans.deallocate()
         lastFrameStorage.deallocate()
+        smoothingStorage.deallocate()
     }
 
     mutating func updateCorrectionSchedule(
@@ -283,6 +305,90 @@ struct AudioRenderState: @unchecked Sendable {
         renderLocalRemainder = total % Int64(sampleRate)
     }
 
+    /// Silence owed before the head span may play. An unstarted span waits exactly; a playing one
+    /// only beyond `playingSpanWaitToleranceUs`, smaller errors being left to correction.
+    private mutating func eligibleWaitFrames(remaining: Int) -> Int {
+        guard let span = timestampSpans.first else { return 0 }
+        guard headSpanStarted else { return waitFrames(span, remaining: remaining) }
+        let needed = waitFrames(span, remaining: Int(Int32.max))
+        let tolerance = Int(playingSpanWaitToleranceUs * Int64(sampleRate) / 1_000_000)
+        guard needed > tolerance else {
+            flowDiagnostics.toleratedWaitFrames += Int64(needed)
+            return 0
+        }
+        return min(needed, remaining)
+    }
+
+    /// Output frames a smoothed correction can span here, or 0 to fall back to a single frame.
+    /// The window stays inside the head span, so it never crosses a placement boundary, and
+    /// inside this callback's buffer.
+    private func smoothingWindow(roomFrames: Int, extraSourceFrames: Int) -> Int {
+        guard bytesPerSample == 2 || bytesPerSample == 4, frameSize > 0,
+              frameSize % bytesPerSample == 0 else { return 0 }
+        var sourceFrames = pcmRingBuffer.availableToRead / frameSize
+        if let span = timestampSpans.first {
+            // Leave the span's last frame to the normal path, which handles the boundary.
+            sourceFrames = min(sourceFrames, span.frames - 1)
+        }
+        let window = min(correctionSmoothingFrames, roomFrames, sourceFrames - extraSourceFrames)
+        return window >= 2 ? window : 0
+    }
+
+    /// Consumes `sourceFrames` and writes them linearly resampled to `outputFrames`, first and
+    /// last frames kept, so the stream stays continuous at both ends. Returns bytes written.
+    private mutating func renderSmoothed(
+        into dest: UnsafeMutablePointer<UInt8>,
+        sourceFrames: Int,
+        outputFrames: Int
+    ) -> Int {
+        let fs = frameSize
+        let source = smoothingStorage.baseAddress!
+        pcmRingBuffer.read(into: source, count: sourceFrames * fs)
+        let channels = fs / bytesPerSample
+        let span = Int64(sourceFrames - 1)
+        let steps = Int64(outputFrames - 1)
+        if bytesPerSample == 2 {
+            Self.resample(
+                source.assumingMemoryBound(to: Int16.self), into: UnsafeMutableRawPointer(dest).assumingMemoryBound(to: Int16.self),
+                channels: channels, span: span, steps: steps
+            )
+        } else {
+            Self.resample(
+                source.assumingMemoryBound(to: Int32.self), into: UnsafeMutableRawPointer(dest).assumingMemoryBound(to: Int32.self),
+                channels: channels, span: span, steps: steps
+            )
+        }
+        memcpy(lastFrameStorage.baseAddress!, dest + (outputFrames - 1) * fs, fs)
+        lastFrameValid = true
+        consumeTimestamp(sourceFrames)
+        advanceRenderTime(outputFrames)
+        return outputFrames * fs
+    }
+
+    /// Output frame `i` of `steps + 1` reads source position `i * span / steps`, interpolated.
+    private static func resample<Sample: FixedWidthInteger>(
+        _ source: UnsafeMutablePointer<Sample>,
+        into output: UnsafeMutablePointer<Sample>,
+        channels: Int,
+        span: Int64,
+        steps: Int64
+    ) {
+        for frame in 0 ... Int(steps) {
+            let position = Int64(frame) * span
+            let index = Int(position / steps)
+            let fraction = position % steps
+            for channel in 0 ..< channels {
+                let from = Int64(source[index * channels + channel])
+                let value: Int64 = if fraction == 0 {
+                    from
+                } else {
+                    from + (Int64(source[(index + 1) * channels + channel]) - from) * fraction / steps
+                }
+                output[frame * channels + channel] = Sample(truncatingIfNeeded: value)
+            }
+        }
+    }
+
     mutating func fillFrames(into dest: UnsafeMutablePointer<UInt8>, capacity: Int) -> Int {
         let fs = frameSize
         var outOffset = 0
@@ -297,13 +403,13 @@ struct AudioRenderState: @unchecked Sendable {
                 }
                 needsPlacement = false
             }
-            let waiting = checkEligibility ? timestampSpans.first.map {
-                waitFrames($0, remaining: (capacity - outOffset) / fs)
-            } ?? 0 : 0
+            let waiting = checkEligibility ? eligibleWaitFrames(remaining: (capacity - outOffset) / fs) : 0
             if waiting > 0 {
                 let frames = waiting
                 if startupOffsetUs == nil {
                     startupPadFrames += Int64(frames)
+                } else {
+                    flowDiagnostics.waitPadFrames += Int64(frames)
                 }
                 memset(dest + outOffset, 0, frames * fs)
                 outOffset += frames * fs
@@ -316,6 +422,12 @@ struct AudioRenderState: @unchecked Sendable {
                 dropCounter = dropCounter > 0 ? dropCounter - 1 : 0
                 if dropCounter == 0 {
                     dropCounter = correctionSchedule.dropEveryNFrames
+                    let window = smoothingWindow(roomFrames: (capacity - outOffset) / fs, extraSourceFrames: 1)
+                    if window > 0 {
+                        outOffset += renderSmoothed(into: dest + outOffset, sourceFrames: window + 1, outputFrames: window)
+                        flowDiagnostics.correctionDrops += 1
+                        continue
+                    }
                     if pcmRingBuffer.availableToRead >= fs {
                         pcmRingBuffer.skip(fs)
                         flowDiagnostics.correctionDrops += 1
@@ -333,6 +445,13 @@ struct AudioRenderState: @unchecked Sendable {
                 insertCounter = insertCounter > 0 ? insertCounter - 1 : 0
                 if insertCounter == 0 {
                     insertCounter = correctionSchedule.insertEveryNFrames
+                    let window = smoothingWindow(roomFrames: (capacity - outOffset) / fs - 1, extraSourceFrames: 0)
+                    if window > 0 {
+                        outOffset += renderSmoothed(into: dest + outOffset, sourceFrames: window, outputFrames: window + 1)
+                        flowDiagnostics.correctionInserts += 1
+                        continue
+                    }
+                    flowDiagnostics.correctionInserts += 1
                     if lastFrameValid {
                         memcpy(dest + outOffset, lastFrameStorage.baseAddress!, fs)
                     } else {

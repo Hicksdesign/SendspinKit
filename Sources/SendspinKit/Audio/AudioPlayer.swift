@@ -281,6 +281,7 @@ actor AudioPlayer {
             state.enqueueFailures = 0
             state.startupOffsetUs = nil
             state.frameSize = computedFrameSize
+            state.bytesPerSample = bytesPerSample
             state.processCallbackFormat = effectiveFormat
             state.lastFrameValid = false
             memset(state.lastFrameStorage.baseAddress!, 0, state.lastFrameStorage.count)
